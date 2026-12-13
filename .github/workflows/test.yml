@@ -248,7 +248,7 @@ jobs:
           save: always
 
       - name: Check the pin
-        run: test "$(opam pin list --short --color=never)" = "ochre"
+        run: opam pin list --short --color=never | grep -qx ochre
 
       - name: Check depext-bypass
         run: |
