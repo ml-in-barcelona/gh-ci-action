@@ -5,6 +5,9 @@ inputs:
   max-size:
     description: Size limit passed to `dune cache trim --size`.
     default: 2GB
+  save:
+    description: "'default-branch' saves the dune cache only on the default branch, and never under pull_request_target; 'always' saves it on every ref."
+    default: default-branch
 
 runs:
   using: composite
@@ -14,7 +17,14 @@ runs:
       shell: bash
       env:
         MAX_SIZE: ${{ inputs.max-size }}
+        SAVE: ${{ inputs.save }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
+        if [[ "$SAVE" != default-branch && "$SAVE" != always ]]; then
+          echo "::error::save must be 'default-branch' or 'always', not '$SAVE'"
+          exit 1
+        fi
+        if [[ "$SAVE" != always ]] && [[ "$GITHUB_EVENT_NAME" == pull_request_target || ( "$GITHUB_EVENT_NAME" != schedule && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ) ]]; then exit 0; fi
         if [[ -z "${DUNE_CACHE_ROOT:-}" ]]; then
           echo "::notice::dune-cache/load did not run, so the dune cache is not saved."
           exit 0

@@ -32,6 +32,9 @@ inputs:
   depext-bypass:
     description: Space-separated system packages that opam treats as installed (`opam option depext-bypass`), for example npm when actions/setup-node provides it.
     default: ''
+  save:
+    description: "'default-branch' saves the opam cache only on the default branch, and never under pull_request_target; 'always' saves it on every ref."
+    default: default-branch
 
 outputs:
   cache-hit:
@@ -53,13 +56,28 @@ runs:
         EXTRAS: ${{ inputs.extra-packages }}
         COMPILER: ${{ inputs.ocaml-compiler }}
         REPOSITORIES: ${{ inputs.opam-repositories }}
-        DEPS: ${{ inputs.install-deps }}
+        DEPS: ${{ inputs.install-deps == 'false' && 'false' || 'true' }}
+        SAVE: ${{ inputs.save }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         OPAM_FILES_HASH: ${{ hashFiles('*.opam', '*.opam.locked', 'dune-project') }}
       run: |
+        if [[ "$SAVE" != default-branch && "$SAVE" != always ]]; then
+          echo "::error::save must be 'default-branch' or 'always', not '$SAVE'"
+          exit 1
+        fi
+        if [[ "$SAVE" == always ]] || [[ "$GITHUB_EVENT_NAME" != pull_request_target && ( "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ) ]]; then
+          echo "save=true" >> "$GITHUB_OUTPUT"
+        fi
         echo "opts=$OPTS" >> "$GITHUB_OUTPUT"
         echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
         echo "extras=${EXTRAS//$'\n'/ }" >> "$GITHUB_OUTPUT"
-        if [[ "${GH_CI_OCAML_READY:-}" == "$COMPILER" ]]; then echo "again=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+        ready="$COMPILER $(printf '%s' "$REPOSITORIES" | tr -d '[:space:]')"
+        echo "ready=$ready" >> "$GITHUB_OUTPUT"
+        if [[ "${GH_CI_OCAML_READY:-}" == "$ready" ]]; then echo "again=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+        if [[ "${GH_CI_OCAML_READY:-}" == "$COMPILER "* ]]; then
+          echo "::error::an earlier call in this job set up OCaml $COMPILER with other opam-repositories (${GH_CI_OCAML_READY#* }); a second call reuses that switch and cannot change its repositories. Pass the same opam-repositories."
+          exit 1
+        fi
         image="${ImageOS:-$(. /etc/os-release 2>/dev/null; echo "${ID:-}-${VERSION_ID:-}")}"
         version="$(sed -n 's|^ *uses: ocaml/setup-ocaml@v\([0-9][0-9.]*[0-9]\).*|\1|p' "$GITHUB_ACTION_PATH/action.yml")"
         if [[ -z "$version" ]]; then echo "::error::no ocaml/setup-ocaml@v<version> in $GITHUB_ACTION_PATH/action.yml"; exit 1; fi
@@ -72,7 +90,7 @@ runs:
           repos="$(printf '%s' "$REPOSITORIES" | "${sha[@]}")"
           repos="repos-${repos:0:12}-"
         fi
-        prefix="opam-$RUNNER_OS-$RUNNER_ARCH-$image-${COMPILER//[^A-Za-z0-9._+-]/_}-setup-ocaml-$version-$repos"
+        prefix="opam-$RUNNER_OS-$RUNNER_ARCH-$image-${COMPILER//[^A-Za-z0-9._+-]/_}-${repos}setup-ocaml-$version-"
         refs=""
         while read -r _ url _; do
           if [[ "$url" != *://* && "$url" != git@* ]]; then continue; fi
@@ -80,7 +98,12 @@ runs:
           ref=HEAD
           if [[ "$repo" == *#* ]]; then ref="${repo#*#}"; repo="${repo%%#*}"; fi
           if [[ "$ref" == HEAD || "$ref" == refs/* ]]; then pats=("$ref"); else pats=("refs/heads/$ref" "refs/tags/$ref"); fi
-          if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then refs+="$(git ls-remote -- "$repo" "${pats[@]}" 2>/dev/null || echo "$ref")"$'\n'; fi
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then continue; fi
+          if ! commit="$(git ls-remote -- "$repo" "${pats[@]}")"; then
+            echo "::warning::git ls-remote failed for pin $url, so the cache key holds the ref '$ref', not its commit. New commits on it do not rebuild the switch."
+            commit="$ref"
+          fi
+          refs+="$commit"$'\n'
         done <<< "$PINS"
 
         if [[ "$DEPS" == "false" ]]; then deps="no-deps"; else deps="$OPAM_FILES_HASH"; fi
@@ -112,7 +135,7 @@ runs:
 
     - name: Use OCaml ${{ inputs.ocaml-compiler }}
       if: steps.key.outputs.again != 'true' && steps.restore.outputs.cache-matched-key == ''
-      uses: ocaml/setup-ocaml@v3.9.0
+      uses: ocaml/setup-ocaml@v3.9.1
       with:
         ocaml-compiler: ${{ inputs.ocaml-compiler }}
         opam-repositories: ${{ inputs.opam-repositories }}
@@ -145,7 +168,7 @@ runs:
     - name: Install opam dependencies
       shell: bash
       env:
-        COMPILER: ${{ inputs.ocaml-compiler }}
+        READY: ${{ steps.key.outputs.ready }}
         PINS: ${{ inputs.pins }}
         OPTS: ${{ steps.key.outputs.opts }}
         EXTRAS: ${{ steps.key.outputs.extras }}
@@ -155,7 +178,7 @@ runs:
         MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
         BYPASS: ${{ inputs.depext-bypass }}
       run: |
-        echo "GH_CI_OCAML_READY=$COMPILER" >> "$GITHUB_ENV"
+        echo "GH_CI_OCAML_READY=$READY" >> "$GITHUB_ENV"
         read -r -a opts <<< "$OPTS"
         read -r -a extras <<< "$EXTRAS"
         read -r -a bypass <<< "$BYPASS"
@@ -177,6 +200,7 @@ runs:
           exit 0
         fi
 
+        if [[ -n "$MATCHED" ]]; then before=$'\n'"$(opam pin list --color=never | tr -d '\r' | tr -s ' ')"$'\n'; fi
         pinned=" "
         while read -r name url extra; do
           if [[ -z "$name" ]]; then continue; fi
@@ -189,10 +213,19 @@ runs:
         done <<< "$PINS"
 
         if [[ -n "$MATCHED" ]]; then
-          for name in $(opam pin list --short --color=never | tr -d '\r'); do
-            if [[ "$pinned" != *" $name "* ]]; then opam pin remove "$name" -y; fi
-          done
+          installed=" $(opam list --installed --short --color=never | tr -d '\r' | tr '\n' ' ')"
+          moved=()
+          while IFS= read -r line; do
+            if [[ -z "$line" ]]; then continue; fi
+            name="${line%%.*}"
+            if [[ "$pinned" != *" $name "* ]]; then
+              opam pin remove "$name" -y
+            elif [[ "$installed" == *" $name "* && "$before" == *$'\n'"${line%% *} "* && "$before" != *$'\n'"$line"$'\n'* ]]; then
+              moved+=("$name")
+            fi
+          done <<< "$(opam pin list --color=never | tr -d '\r' | tr -s ' ')"
           opam update --repositories
+          if (( ${#moved[@]} )); then opam reinstall "${moved[@]}"; fi
           shopt -s nullglob
           projects=(*.opam)
           if [[ "$DEPS" == "false" ]]; then projects=(); fi
@@ -223,7 +256,7 @@ runs:
         fi
 
     - name: Save opam cache
-      if: steps.key.outputs.again != 'true' && steps.restore.outputs.cache-hit != 'true'
+      if: steps.key.outputs.again != 'true' && steps.restore.outputs.cache-hit != 'true' && steps.key.outputs.save == 'true'
       uses: actions/cache/save@v6
       with:
         path: |

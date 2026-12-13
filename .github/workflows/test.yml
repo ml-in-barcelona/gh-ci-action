@@ -17,8 +17,38 @@ defaults:
 env:
   OCHRE_PIN: ochre https://github.com/davesnx/ochre.git#f367ec7b372e20fddabc065201cf696564361abe
   OCHRE_VERSIONED_PIN: ochre.0.1.0 https://github.com/davesnx/ochre.git#f367ec7b372e20fddabc065201cf696564361abe
+  RUN_REPOSITORY: run-${{ github.run_id }}-${{ github.run_attempt }}
+  PINS_REPOSITORY: pins-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # SC2153: DEPS, OPTS, EXTRAS and BYPASS come from the step env, which
+      # shellcheck cannot see. SC1091: /etc/os-release exists only on the
+      # runner. SC2028: the backslashes are Windows paths, not escapes.
+      # SC2129: style only.
+      - name: Check the run blocks of the actions
+        run: |
+          status=0
+          for file in action.yml dune-cache/*/action.yml; do
+            for i in $(seq 0 $(( $(yq '.runs.steps | length' "$file") - 1 ))); do
+              script="$(yq -r ".runs.steps[$i].run // \"\"" "$file")"
+              if [[ -n "$script" ]] && ! shellcheck -s bash -e SC1091,SC2028,SC2129,SC2153 - <<< "$script"; then
+                echo "::error file=$file::shellcheck failed on step $i"
+                status=1
+              fi
+            done
+          done
+          exit "$status"
+
+      - name: Check the workflow
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
   save:
     name: Save on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -42,6 +72,7 @@ jobs:
           ocaml-compiler: 5.4.0
           pins: ${{ env.OCHRE_PIN }}
           extra-packages: cppo
+          save: always
 
       - name: Check the extra package is installed
         run: opam exec -- cppo -version
@@ -71,6 +102,29 @@ jobs:
           opam exec -- dune build @runtest --trace-file=trace.json
           test "$(opam exec -- dune trace commands --trace-file=trace.json | grep -vc -e '-config')" = "0"
 
+      - name: Setup with other repositories
+        id: other-repositories
+        continue-on-error: true
+        uses: ./.action
+        with:
+          ocaml-compiler: 5.4.0
+          opam-repositories: |
+            upstream: https://opam.ocaml.org
+
+      - name: Check a call with other repositories fails
+        run: test "${{ steps.other-repositories.outcome }}" = "failure"
+
+      - name: Setup with a pin without URL
+        id: pin-without-url
+        continue-on-error: true
+        uses: ./.action
+        with:
+          ocaml-compiler: 5.4.0
+          pins: ochre
+
+      - name: Check a pin without URL fails
+        run: test "${{ steps.pin-without-url.outcome }}" = "failure"
+
   restore:
     name: Restore on ${{ matrix.os }}
     needs: save
@@ -98,14 +152,50 @@ jobs:
       - name: Check the exact cache hit
         run: test "${{ steps.setup.outputs.cache-hit }}" = "true"
 
+      - name: Check the repository list is the default
+        run: test "$(opam repository list --short --color=never | tr -d '\r')" = "default"
+
       - name: Check the extra package is restored
         run: opam exec -- cppo -version
 
       - run: opam exec -- dune build @runtest
 
+  repositories-without-deps:
+    name: Repositories and no dependencies on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: .action
+
+      - run: cp .action/test/fixture/* .
+
+      - name: Setup
+        uses: ./.action
+        with:
+          ocaml-compiler: 5.4.0
+          opam-repositories: |
+            ${{ env.RUN_REPOSITORY }}: https://opam.ocaml.org
+          install-deps: false
+          extra-packages: ocamlfind
+          save: always
+
+      - name: Check the repository list
+        run: test "$(opam repository list --short --color=never | tr -d '\r')" = "$RUN_REPOSITORY"
+
+      - name: Check only the extra package is installed
+        run: |
+          opam exec -- ocamlfind list > /dev/null
+          test -z "$(opam list --installed --short --color=never dune | tr -d '\r')"
+
   keep-versioned-pin:
     name: Keep versioned pin on ${{ matrix.os }}
-    needs: save
+    needs: repositories-without-deps
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -124,6 +214,8 @@ jobs:
         uses: ./.action
         with:
           ocaml-compiler: 5.4.0
+          opam-repositories: |
+            ${{ env.RUN_REPOSITORY }}: https://opam.ocaml.org
           pins: ${{ env.OCHRE_VERSIONED_PIN }}
           extra-packages: cppo
 
@@ -133,13 +225,9 @@ jobs:
       - name: Check the pin is kept
         run: opam pin list --short --color=never | tr -d '\r' | grep -qx ochre
 
-  repositories-without-deps:
-    name: Repositories and no dependencies on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  pin-branch:
+    name: Pin a branch
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -148,21 +236,53 @@ jobs:
 
       - run: cp .action/test/fixture/* .
 
-      # Same URL as the default, under another name, so the check below
-      # proves the input reached opam.
       - name: Setup
         uses: ./.action
         with:
           ocaml-compiler: 5.4.0
           opam-repositories: |
-            upstream: https://opam.ocaml.org
+            ${{ env.PINS_REPOSITORY }}: https://opam.ocaml.org
           install-deps: false
-          extra-packages: ocamlfind
+          pins: ochre https://github.com/davesnx/ochre.git#main
+          depext-bypass: npm
+          save: always
 
-      - name: Check the repository list
-        run: opam repository list --short --color=never | tr -d '\r' | grep -qx upstream
+      - name: Check the pin
+        run: test "$(opam pin list --short --color=never)" = "ochre"
 
-      - name: Check only the extra package is installed
+      - name: Check depext-bypass
         run: |
-          opam exec -- ocamlfind list > /dev/null
-          test -z "$(opam list --installed --short --color=never dune | tr -d '\r')"
+          bypass="$(opam option depext-bypass)"
+          [[ "$bypass" == *npm* ]]
+
+  drop-pin:
+    name: Drop a pin
+    needs: pin-branch
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: .action
+
+      - run: cp .action/test/fixture/* .
+
+      - name: Setup
+        id: setup
+        uses: ./.action
+        with:
+          ocaml-compiler: 5.4.0
+          opam-repositories: |
+            ${{ env.PINS_REPOSITORY }}: https://opam.ocaml.org
+          install-deps: false
+
+      - name: Check the key matched by prefix only
+        run: test "${{ steps.setup.outputs.cache-hit }}" = "false"
+
+      - name: Check the pin is removed
+        run: test -z "$(opam pin list --short --color=never)"
+
+      - name: Check depext-bypass is reset
+        run: |
+          bypass="$(opam option depext-bypass)"
+          [[ "$bypass" != *npm* ]]

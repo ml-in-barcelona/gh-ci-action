@@ -48,6 +48,9 @@ repository root.
 - Otherwise: restores an older switch and runs `opam update`, or runs
   `ocaml/setup-ocaml` when nothing matches. Then it pins, runs
   `opam install . --deps-only`, runs `opam clean` and saves the switch at once.
+  By default it saves only on the default branch, and never under
+  `pull_request_target`: pull requests read the default branch's caches, and
+  their own saves would push those out.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
@@ -60,15 +63,20 @@ repository root.
 | `with-dev-setup` | `false` | Adds `--with-dev-setup`. |
 | `extra-packages` | empty | Space-separated packages, such as tools, installed after the dependencies. The `with-*` inputs do not apply to them. |
 | `depext-bypass` | empty | Space-separated system packages that opam treats as installed, such as `npm` when `actions/setup-node` provides it. |
+| `save` | `default-branch` | `default-branch` saves the switch only on the default branch, and never under `pull_request_target`; `always` saves it on every ref. |
 
 Output: `cache-hit` (`true` when this call restored the exact key, else `false`).
 
-One job uses one compiler. A second call with the same compiler reuses the switch.
-A second call with another compiler restores its cache over the first switch.
+One job uses one compiler. A second call with the same compiler and
+`opam-repositories` reuses the switch. A second call with the same compiler and
+other `opam-repositories` fails. A second call with another compiler restores
+its cache over the first switch.
 
 A pin URL with a branch or tag, or with no `#ref`, can get new commits. The
 cache key includes the commit that ref points to now (`git ls-remote`), so a
-new commit rebuilds the switch. On Windows, the install runs up to 3 times.
+new commit rebuilds the switch. When `git ls-remote` fails, the key holds the
+ref name instead, and the step prints a warning. On Windows, the install runs
+up to 3 times.
 
 ### OxCaml
 
@@ -95,7 +103,8 @@ end, so add this step yourself. Keep the default `if` (success only): after a
 failed test, the cache holds its wrong output, and dune replays it in the next
 run without running the test again. When the build added more than 1 MB to the
 cache, it trims the cache to `max-size` (default `2GB`) and saves it. It does
-nothing when `dune-cache/load` did not run.
+nothing when `dune-cache/load` did not run. Like the root action, it saves only
+on the default branch unless `save: always` is set.
 
 ## Cram tests
 
