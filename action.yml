@@ -252,7 +252,7 @@ runs:
           sleep 10
         done
         if [[ "$AGAIN" != "true" ]]; then
-          opam clean --all-switches --download-cache --logs --repo-cache --untracked --unused-repositories
+          opam clean --all-switches --download-cache --logs --untracked --unused-repositories
         fi
 
     - name: Save opam cache
